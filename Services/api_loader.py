@@ -1,187 +1,180 @@
-# Services/etl.py
+# Services/api_loader.py
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import pytz
+import requests
+import streamlit as st
+from Services.etl import cleanse_dataframe, run_etl_pipeline
 
 TZ = pytz.timezone("Asia/Bangkok")
-EXPECTED_COLS = [
-    "Date",
-    "Province",
-    "Station",
-    "Lat",
-    "Lon",
-    "CO2",
-    "CH4",
-    "NO2",
-    "PM25",
-    "Temp",
-    "Humidity",
-    "Source",
-]
-NUMERIC_COLS = ["CO2", "CH4", "NO2", "PM25", "Temp", "Humidity"]
-COORD_COLS = ["Lat", "Lon"]
-
-VALID_RANGES = {
-    "CO2": (200.0, 5000.0),
-    "CH4": (500.0, 10000.0),
-    "NO2": (0.0, 2000.0),
-    "PM25": (0.0, 1000.0),
-    "Temp": (-20.0, 60.0),
-    "Humidity": (0.0, 100.0),
-    "Lat": (-90.0, 90.0),
-    "Lon": (-180.0, 180.0),
-}
-
-COLUMN_ALIASES = {
-    "timestamp": "Date",
-    "datetime": "Date",
-    "date": "Date",
-    "time": "Date",
-    "province": "Province",
-    "areath": "Province",
-    "area_th": "Province",
-    "station": "Station",
-    "station_name": "Station",
-    "nameth": "Station",
-    "name_th": "Station",
-    "lat": "Lat",
-    "latitude": "Lat",
-    "lon": "Lon",
-    "lng": "Lon",
-    "long": "Lon",
-    "longitude": "Lon",
-    "co2": "CO2",
-    "co2_ppm": "CO2",
-    "ch4": "CH4",
-    "ch4_ppb": "CH4",
-    "no2": "NO2",
-    "no2_ppb": "NO2",
-    "pm25": "PM25",
-    "pm2_5": "PM25",
-    "pm_25": "PM25",
-    "temp": "Temp",
-    "temperature": "Temp",
-    "humidity": "Humidity",
-    "rh": "Humidity",
-    "source": "Source",
-}
 
 
-def normalize_datetime(series: pd.Series) -> pd.Series:
-    dt = pd.to_datetime(series, errors="coerce")
-    if getattr(dt.dt, "tz", None) is not None:
-        dt = dt.dt.tz_convert(TZ).dt.tz_localize(None)
-    return dt
+def _get_secret(section: str) -> dict:
+    try:
+        if section in st.secrets:
+            return dict(st.secrets[section])
+    except Exception:
+        pass
+    return {}
 
 
-def cleanse_dataframe(df: pd.DataFrame, default_source: str = "Unknown") -> pd.DataFrame:
-    """Step 2: ETL & Cleansing"""
-    if df is None or df.empty:
-        return pd.DataFrame(columns=EXPECTED_COLS)
+def fetch_air4thai() -> pd.DataFrame:
+    cfg = _get_secret("air4thai")
+    url = cfg.get("url", "").strip()
+    if not url:
+        return pd.DataFrame()
 
-    work = df.copy()
-    rename_dict = {
-        col: COLUMN_ALIASES[col.strip().lower()]
-        for col in work.columns
-        if col.strip().lower() in COLUMN_ALIASES
-    }
-    work = work.rename(columns=rename_dict)
+    params = {}
+    if cfg.get("station_id"):
+        params["stationID"] = cfg["station_id"]
 
-    if "Source" not in work.columns:
-        work["Source"] = default_source
-    else:
-        work["Source"] = work["Source"].fillna(default_source)
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
 
-    for col in EXPECTED_COLS:
-        if col not in work.columns:
-            work[col] = np.nan
+    records = []
+    if isinstance(payload, dict):
+        stations = payload.get("stations") or payload.get("data") or []
+        for stn in stations:
+            aq = stn.get("AQILast", stn)
+            date_str = f"{aq.get('date', '')} {aq.get('time', '')}".strip()
+            records.append({
+                "Date": date_str or stn.get("Date"),
+                "Province": stn.get("areaTH", "General"),
+                "Station": stn.get("nameTH") or stn.get("stationID", "Main Station"),
+                "Lat": pd.to_numeric(stn.get("lat"), errors="coerce"),
+                "Lon": pd.to_numeric(stn.get("long"), errors="coerce"),
+                "PM25": aq.get("PM25", {}).get("value") if isinstance(aq.get("PM25"), dict) else aq.get("PM25"),
+                "NO2": aq.get("NO2", {}).get("value") if isinstance(aq.get("NO2"), dict) else aq.get("NO2"),
+                "CO2": aq.get("CO2", {}).get("value") if isinstance(aq.get("CO2"), dict) else aq.get("CO2"),
+                "Temp": aq.get("TEMP", {}).get("value") if isinstance(aq.get("TEMP"), dict) else aq.get("Temp"),
+                "Humidity": aq.get("RH", {}).get("value") if isinstance(aq.get("RH"), dict) else aq.get("Humidity"),
+            })
+    elif isinstance(payload, list):
+        records = payload
 
-    work["Province"] = work["Province"].fillna("General").astype(str).str.strip().replace("", "General")
-    work["Station"] = work["Station"].fillna("Main Station").astype(str).str.strip().replace("", "Main Station")
-
-    work["Date"] = normalize_datetime(work["Date"])
-    work = work.dropna(subset=["Date"])
-
-    for col in NUMERIC_COLS + COORD_COLS:
-        work[col] = pd.to_numeric(work[col], errors="coerce")
-        low, high = VALID_RANGES[col]
-        work.loc[(work[col] < low) | (work[col] > high), col] = np.nan
-
-    work = (
-        work.sort_values("Date")
-        .drop_duplicates(subset=["Date", "Station", "Source"], keep="last")
-        .reset_index(drop=True)
-    )
-    work[NUMERIC_COLS] = work[NUMERIC_COLS].interpolate(method="linear", limit=3, limit_direction="both")
-    return work[EXPECTED_COLS]
+    return cleanse_dataframe(pd.DataFrame(records), default_source="Air4Thai")
 
 
-def merge_multi_source(dfs: list[pd.DataFrame]) -> pd.DataFrame:
-    """รวมข้อมูลจากหลายแหล่งตามเวลาและสถานี"""
-    valid = [d for d in dfs if d is not None and not d.empty]
-    if not valid:
-        return pd.DataFrame(columns=EXPECTED_COLS)
+def fetch_tmd() -> pd.DataFrame:
+    cfg = _get_secret("tmd")
+    url = cfg.get("url", "").strip()
+    if not url:
+        return pd.DataFrame()
 
-    combined = pd.concat(valid, ignore_index=True)
-    combined["Date"] = normalize_datetime(combined["Date"])
-    combined["Province"] = combined["Province"].fillna("General").astype(str).str.strip().replace("", "General")
-    combined["Station"] = combined["Station"].fillna("Main Station").astype(str).str.strip().replace("", "Main Station")
-    combined = combined.dropna(subset=["Date"]).sort_values("Date")
-
-    agg_map = {col: "mean" for col in NUMERIC_COLS}
-    agg_map["Province"] = "first"
-    agg_map["Lat"] = "first"
-    agg_map["Lon"] = "first"
-    agg_map["Source"] = lambda s: ", ".join(sorted(set(str(x).strip() for x in s.dropna() if str(x).strip())))
-
-    merged = combined.groupby(["Date", "Station"], as_index=False).agg(agg_map)
-    merged = merged.sort_values("Date").reset_index(drop=True)
-    merged[NUMERIC_COLS] = merged[NUMERIC_COLS].interpolate(method="linear", limit=3, limit_direction="both")
-    return merged[EXPECTED_COLS].round(2)
+    headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+    resp = requests.get(url, headers=headers, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    rows = payload.get("data", payload) if isinstance(payload, dict) else payload
+    return cleanse_dataframe(pd.DataFrame(rows), default_source="TMD API")
 
 
-def data_quality_check(df: pd.DataFrame) -> tuple[bool, pd.DataFrame]:
-    """Step 3: Data Quality Check"""
-    if df is None or df.empty:
-        return False, pd.DataFrame(columns=EXPECTED_COLS)
+def fetch_sentinel5p() -> pd.DataFrame:
+    cfg = _get_secret("sentinel5p")
+    url = cfg.get("url", "").strip()
+    if not url:
+        return pd.DataFrame()
 
-    valid_df = df.copy()
-    for col in EXPECTED_COLS:
-        if col not in valid_df.columns:
-            valid_df[col] = np.nan
-
-    valid_df["Province"] = valid_df["Province"].fillna("General").astype(str).str.strip().replace("", "General")
-    valid_df["Station"] = valid_df["Station"].fillna("Main Station").astype(str).str.strip().replace("", "Main Station")
-
-    valid_df["Date"] = normalize_datetime(valid_df["Date"])
-    valid_df = valid_df.dropna(subset=["Date"])
-
-    for col in NUMERIC_COLS + COORD_COLS:
-        valid_df[col] = pd.to_numeric(valid_df[col], errors="coerce")
-        low, high = VALID_RANGES[col]
-        valid_df = valid_df[
-            valid_df[col].isna() | ((valid_df[col] >= low) & (valid_df[col] <= high))
-        ]
-
-    valid_df = valid_df.dropna(subset=NUMERIC_COLS, how="all")
-    valid_df = (
-        valid_df.drop_duplicates(subset=["Date", "Station"], keep="last")
-        .sort_values("Date")
-        .reset_index(drop=True)
-    )
-    return (not valid_df.empty), valid_df[EXPECTED_COLS].round(2)
+    headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+    resp = requests.get(url, headers=headers, timeout=20)
+    resp.raise_for_status()
+    payload = resp.json()
+    rows = payload.get("data", payload) if isinstance(payload, dict) else payload
+    return cleanse_dataframe(pd.DataFrame(rows), default_source="Sentinel-5P")
 
 
-def run_etl_pipeline(raw_dfs: list[pd.DataFrame], max_cycles: int = 2) -> pd.DataFrame:
-    """รัน Step 2 -> Step 3 ตามแผนผัง"""
-    cleaned_list = [cleanse_dataframe(d) for d in raw_dfs if d is not None and not d.empty]
-    current_df = merge_multi_source(cleaned_list)
+def fetch_openaq() -> pd.DataFrame:
+    cfg = _get_secret("openaq")
+    url = cfg.get("url", "").strip()
+    if not url:
+        return pd.DataFrame()
 
-    for _ in range(max_cycles):
-        ok, checked_df = data_quality_check(current_df)
-        if ok:
-            return checked_df
-        current_df = cleanse_dataframe(current_df)
+    headers = {"X-API-Key": cfg["api_key"]} if cfg.get("api_key") else {}
+    resp = requests.get(url, headers=headers, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    results = payload.get("results", payload) if isinstance(payload, dict) else payload
 
-    _, final_df = data_quality_check(current_df)
-    return final_df
+    records = []
+    if isinstance(results, list):
+        for item in results:
+            dt_val = None
+            if isinstance(item.get("period"), dict):
+                dt_val = item["period"].get("datetimeTo", {}).get("utc") or item["period"].get("datetimeFrom", {}).get("utc")
+            if not dt_val:
+                dt_val = item.get("date", {}).get("utc") if isinstance(item.get("date"), dict) else item.get("datetime")
+
+            coords = item.get("coordinates") if isinstance(item.get("coordinates"), dict) else {}
+            param_name = (
+                str(item["parameter"].get("name", "")).lower()
+                if isinstance(item.get("parameter"), dict)
+                else str(item.get("parameter", "")).lower()
+            )
+            val = item.get("value")
+            row = {
+                "Date": dt_val,
+                "Province": item.get("province") or item.get("country") or "General",
+                "Station": item.get("location") or item.get("station") or "OpenAQ Station",
+                "Lat": pd.to_numeric(coords.get("latitude"), errors="coerce"),
+                "Lon": pd.to_numeric(coords.get("longitude"), errors="coerce"),
+            }
+            if "pm25" in param_name or "pm2.5" in param_name:
+                row["PM25"] = val
+            elif "no2" in param_name:
+                row["NO2"] = val
+            elif "co2" in param_name:
+                row["CO2"] = val
+            elif "ch4" in param_name:
+                row["CH4"] = val
+            elif "temp" in param_name:
+                row["Temp"] = val
+            elif "humidity" in param_name or "relativehumidity" in param_name:
+                row["Humidity"] = val
+            records.append(row)
+
+    return cleanse_dataframe(pd.DataFrame(records), default_source="OpenAQ")
+
+
+def generate_fallback_data(days: int = 365) -> pd.DataFrame:
+    """ข้อมูลสำรองชั่วคราวเมื่อแหล่งข้อมูลภายนอกยังไม่ได้ตั้งค่าหรือเชื่อมต่อไม่ได้"""
+    now = datetime.now(TZ).replace(minute=0, second=0, microsecond=0)
+    dates = pd.date_range(start=now - pd.Timedelta(days=days), end=now, freq="1h")
+    n = len(dates)
+
+    rng = np.random.default_rng(42)
+    raw = pd.DataFrame({
+        "Date": dates,
+        "Province": "Bangkok",
+        "Station": "Main Station",
+        "Lat": 13.7563,
+        "Lon": 100.5018,
+        "CO2": rng.normal(430, 8, n),
+        "CH4": rng.normal(1860, 15, n),
+        "NO2": rng.normal(42, 3, n),
+        "PM25": rng.normal(25, 5, n),
+        "Temp": rng.normal(33, 2, n),
+        "Humidity": rng.normal(60, 4, n),
+        "Source": "Fallback/Simulated",
+    })
+    return run_etl_pipeline([raw])
+
+
+def fetch_data() -> tuple[pd.DataFrame, list[str]]:
+    """Step 1 -> Step 2 -> Step 3: ดึงจาก 4 แหล่ง แล้วคลีนและตรวจสอบคุณภาพก่อนคืนค่า"""
+    collected = []
+    warnings = []
+
+    for fetcher in (fetch_air4thai, fetch_tmd, fetch_sentinel5p, fetch_openaq):
+        try:
+            df_src = fetcher()
+            if df_src is not None and not df_src.empty:
+                collected.append(df_src)
+        except Exception as e:
+            warnings.append(f"{fetcher.__name__}: {e}")
+
+    if not collected:
+        return generate_fallback_data(days=365), warnings
+
+    return run_etl_pipeline(collected), warnings
