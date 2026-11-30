@@ -1,5 +1,4 @@
 # pages/Station_Map.py
-import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -97,7 +96,10 @@ hover_cols = [
 center_lat = float(plot_map["Lat"].mean())
 center_lon = float(plot_map["Lon"].mean())
 
-fig = px.scatter_mapbox(
+scatter_fn = getattr(px, "scatter_map", None) or getattr(px, "scatter_mapbox")
+style_key = "map_style" if hasattr(px, "scatter_map") else "mapbox_style"
+
+fig = scatter_fn(
     plot_map,
     lat="Lat",
     lon="Lon",
@@ -109,7 +111,7 @@ fig = px.scatter_mapbox(
     size_max=22,
     zoom=5.5 if len(plot_map) > 1 else 10,
     center={"lat": center_lat, "lon": center_lon},
-    mapbox_style="open-street-map",
+    **{style_key: "open-street-map"},
     height=600,
 )
 fig.update_layout(margin=dict(l=0, r=0, t=10, b=0), paper_bgcolor="#030712")
