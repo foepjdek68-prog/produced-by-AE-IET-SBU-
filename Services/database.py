@@ -8,10 +8,41 @@ DB_PATH = "Storage/GHG_Database.db"
 TABLE_NAME = "ghg_data"
 DEDUP_KEYS = ["Date", "Station"]
 
+# ค่าเริ่มต้นสำหรับข้อมูลเก่าที่ยังไม่มีชื่อพื้นที่/สถานี/พิกัด
+DEFAULT_AREA = {
+    "Province": "General",
+    "Station": "Main Station",
+    "Lat": 13.7563,
+    "Lon": 100.5018,
+}
+
 
 def get_connection() -> sqlite3.Connection:
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     return sqlite3.connect(DB_PATH, timeout=30)
+
+
+def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
+    """เติมคอลัมน์ที่ขาดและค่าเริ่มต้นให้ข้อมูลเก่าโดยไม่ทำลายข้อมูลเดิม"""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=EXPECTED_COLS)
+
+    work = df.copy()
+    for col in EXPECTED_COLS:
+        if col not in work.columns:
+            work[col] = DEFAULT_AREA.get(col, pd.NA)
+
+    for col, fallback_val in DEFAULT_AREA.items():
+        work[col] = work[col].fillna(fallback_val)
+
+    work["Province"] = work["Province"].astype(str).str.strip().replace("", DEFAULT_AREA["Province"])
+    work["Station"] = work["Station"].astype(str).str.strip().replace("", DEFAULT_AREA["Station"])
+    work["Lat"] = pd.to_numeric(work["Lat"], errors="coerce").fillna(DEFAULT_AREA["Lat"])
+    work["Lon"] = pd.to_numeric(work["Lon"], errors="coerce").fillna(DEFAULT_AREA["Lon"])
+
+    work["Date"] = normalize_datetime(work["Date"])
+    work = work.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+    return work[EXPECTED_COLS]
 
 
 def load_data() -> pd.DataFrame:
@@ -20,14 +51,7 @@ def load_data() -> pd.DataFrame:
         df = pd.read_sql(f"SELECT * FROM {TABLE_NAME}", conn)
         if df.empty:
             return pd.DataFrame(columns=EXPECTED_COLS)
-
-        for col in EXPECTED_COLS:
-            if col not in df.columns:
-                df[col] = pd.NA
-
-        df["Date"] = normalize_datetime(df["Date"])
-        df = df.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
-        return df[EXPECTED_COLS]
+        return _normalize_schema(df)
     except Exception:
         return pd.DataFrame(columns=EXPECTED_COLS)
     finally:
@@ -35,7 +59,7 @@ def load_data() -> pd.DataFrame:
 
 
 def save_data(df: pd.DataFrame) -> int:
-    """บันทึกข้อมูลที่ผ่าน Step 3 ลง SQLite โดยรวมกับของเดิมและตัดแถวซ้ำตาม Date และ Station"""
+    """อัปเดตและรวมข้อมูลใหม่เข้ากับข้อมูลเดิมใน SQLite โดยไม่ทิ้งของเก่า"""
     if df is None or df.empty:
         return len(load_data())
 
@@ -43,18 +67,17 @@ def save_data(df: pd.DataFrame) -> int:
     if not ok or clean_df.empty:
         return len(load_data())
 
+    clean_norm = _normalize_schema(clean_df)
     existing_df = load_data()
-    combined = pd.concat([existing_df, clean_df], ignore_index=True) if not existing_df.empty else clean_df
 
-    combined["Date"] = normalize_datetime(combined["Date"])
-    if "Station" not in combined.columns:
-        combined["Station"] = "Main Station"
+    if not existing_df.empty:
+        combined = pd.concat([existing_df, clean_norm], ignore_index=True)
     else:
-        combined["Station"] = combined["Station"].fillna("Main Station").astype(str)
+        combined = clean_norm
 
+    combined = _normalize_schema(combined)
     combined = (
-        combined.dropna(subset=["Date"])
-        .sort_values("Date")
+        combined.sort_values("Date")
         .drop_duplicates(subset=DEDUP_KEYS, keep="last")
         .reset_index(drop=True)
     )
