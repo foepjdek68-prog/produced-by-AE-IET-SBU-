@@ -6,6 +6,7 @@ from Services.etl import EXPECTED_COLS, NUMERIC_COLS, data_quality_check, normal
 
 DB_PATH = "Storage/GHG_Database.db"
 TABLE_NAME = "ghg_data"
+DEDUP_KEYS = ["Date", "Station"]
 
 
 def get_connection() -> sqlite3.Connection:
@@ -34,7 +35,7 @@ def load_data() -> pd.DataFrame:
 
 
 def save_data(df: pd.DataFrame) -> int:
-    """บันทึกข้อมูลที่ผ่าน Step 3 ลง SQLite โดยรวมกับของเดิมและตัดแถวซ้ำ"""
+    """บันทึกข้อมูลที่ผ่าน Step 3 ลง SQLite โดยรวมกับของเดิมและตัดแถวซ้ำตาม Date และ Station"""
     if df is None or df.empty:
         return len(load_data())
 
@@ -46,17 +47,23 @@ def save_data(df: pd.DataFrame) -> int:
     combined = pd.concat([existing_df, clean_df], ignore_index=True) if not existing_df.empty else clean_df
 
     combined["Date"] = normalize_datetime(combined["Date"])
+    if "Station" not in combined.columns:
+        combined["Station"] = "Main Station"
+    else:
+        combined["Station"] = combined["Station"].fillna("Main Station").astype(str)
+
     combined = (
         combined.dropna(subset=["Date"])
         .sort_values("Date")
-        .drop_duplicates(subset=["Date"], keep="last")
+        .drop_duplicates(subset=DEDUP_KEYS, keep="last")
         .reset_index(drop=True)
     )
 
     to_store = combined[EXPECTED_COLS].copy()
     to_store["Date"] = to_store["Date"].dt.strftime("%Y-%m-%d %H:%M:%S")
     for col in NUMERIC_COLS:
-        to_store[col] = pd.to_numeric(to_store[col], errors="coerce").round(2)
+        if col in to_store.columns:
+            to_store[col] = pd.to_numeric(to_store[col], errors="coerce").round(2)
 
     conn = get_connection()
     try:
