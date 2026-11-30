@@ -8,7 +8,6 @@ DB_PATH = "Storage/GHG_Database.db"
 TABLE_NAME = "ghg_data"
 DEDUP_KEYS = ["Date", "Station"]
 
-# ค่าเริ่มต้นสำหรับข้อมูลเก่าที่ยังไม่มีชื่อพื้นที่/สถานี/พิกัด
 DEFAULT_AREA = {
     "Province": "General",
     "Station": "Main Station",
@@ -28,12 +27,15 @@ def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=EXPECTED_COLS)
 
     work = df.copy()
-    for col in EXPECTED_COLS:
+    all_cols = list(dict.fromkeys([*EXPECTED_COLS, *DEFAULT_AREA.keys()]))
+
+    for col in all_cols:
         if col not in work.columns:
             work[col] = DEFAULT_AREA.get(col, pd.NA)
 
     for col, fallback_val in DEFAULT_AREA.items():
-        work[col] = work[col].fillna(fallback_val)
+        if col in work.columns:
+            work[col] = work[col].fillna(fallback_val)
 
     work["Province"] = work["Province"].astype(str).str.strip().replace("", DEFAULT_AREA["Province"])
     work["Station"] = work["Station"].astype(str).str.strip().replace("", DEFAULT_AREA["Station"])
@@ -42,7 +44,7 @@ def _normalize_schema(df: pd.DataFrame) -> pd.DataFrame:
 
     work["Date"] = normalize_datetime(work["Date"])
     work = work.dropna(subset=["Date"]).sort_values("Date").reset_index(drop=True)
-    return work[EXPECTED_COLS]
+    return work[all_cols]
 
 
 def load_data() -> pd.DataFrame:
